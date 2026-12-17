@@ -41,13 +41,8 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-WEBAPP_URL = os.getenv(
-    "WEBAPP_URL",
-    "https://nexora-bot.onrender.com"
-)
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://nexora-bot.onrender.com").rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
-
-ADMIN_ID = 7676544759
 
 ADMIN_ID = 7676544759
 DB_PATH = BASE_DIR / "nexora.db"
@@ -147,6 +142,26 @@ def init_database():
             role TEXT DEFAULT 'member',
             joined_at TEXT,
             FOREIGN KEY(clan_id) REFERENCES clans(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS clan_alliances(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            proposer_clan_id INTEGER NOT NULL,
+            target_clan_id INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL,
+            UNIQUE(proposer_clan_id,target_clan_id),
+            CHECK(proposer_clan_id <> target_clan_id),
+            FOREIGN KEY(proposer_clan_id) REFERENCES clans(id),
+            FOREIGN KEY(target_clan_id) REFERENCES clans(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS world_participants(
+            user_id INTEGER NOT NULL,
+            event_key TEXT NOT NULL,
+            participated_at TEXT NOT NULL,
+            PRIMARY KEY(user_id,event_key),
+            FOREIGN KEY(user_id) REFERENCES users(user_id)
         );
 
         CREATE TABLE IF NOT EXISTS market(
@@ -870,6 +885,10 @@ class ClanRequest(BaseModel):
     name: str = Field(min_length=3, max_length=24)
 
 
+class AllianceRequest(BaseModel):
+    target_clan_id: int = Field(gt=0)
+
+
 class MarketRequest(BaseModel):
     resource: str
     quantity: int = Field(gt=0, le=100000)
@@ -1246,6 +1265,101 @@ async def join_clan(
     log_event(user_id, "Klanga qo'shildi", clan["name"])
 
     return {"ok": True, "message": "Klanga qo'shildingiz"}
+
+
+# =====================================================
+# CLAN ALLIANCES
+# =====================================================
+
+@app.get("/api/alliances")
+async def list_alliances(
+    x_telegram_init_data: str = Header(default="")
+):
+    user_id = authorized_user(x_telegram_init_data)
+    with database() as db:
+        membership = db.execute(
+            "SELECT clan_id,role FROM clan_members WHERE user_id=?",
+            (user_id,)
+        ).fetchone()
+        if not membership:
+            return {"alliances": [], "my_clan_id": None, "is_leader": False}
+        rows = db.execute("""
+            SELECT a.id,a.proposer_clan_id,a.target_clan_id,a.status,a.created_at,
+                   p.name AS proposer_name,t.name AS target_name
+            FROM clan_alliances a
+            JOIN clans p ON p.id=a.proposer_clan_id
+            JOIN clans t ON t.id=a.target_clan_id
+            WHERE a.proposer_clan_id=? OR a.target_clan_id=?
+            ORDER BY a.id DESC
+        """, (membership["clan_id"], membership["clan_id"])).fetchall()
+    return {
+        "alliances": [dict(r) for r in rows],
+        "my_clan_id": membership["clan_id"],
+        "is_leader": membership["role"] == "leader"
+    }
+
+
+@app.post("/api/alliances")
+async def propose_alliance(
+    data: AllianceRequest,
+    x_telegram_init_data: str = Header(default="")
+):
+    user_id = authorized_user(x_telegram_init_data)
+    with database() as db:
+        membership = db.execute(
+            "SELECT clan_id,role FROM clan_members WHERE user_id=?",
+            (user_id,)
+        ).fetchone()
+        if not membership or membership["role"] != "leader":
+            raise HTTPException(403, "Ittifoq taklifini faqat klan rahbari yuboradi")
+        target = db.execute(
+            "SELECT id FROM clans WHERE id=?", (data.target_clan_id,)
+        ).fetchone()
+        if not target:
+            raise HTTPException(404, "Klan topilmadi")
+        if data.target_clan_id == membership["clan_id"]:
+            raise HTTPException(400, "O'z klaningizga taklif yubora olmaysiz")
+        existing = db.execute("""
+            SELECT id,status FROM clan_alliances
+            WHERE (proposer_clan_id=? AND target_clan_id=?)
+               OR (proposer_clan_id=? AND target_clan_id=?)
+        """, (membership["clan_id"], data.target_clan_id,
+              data.target_clan_id, membership["clan_id"])).fetchone()
+        if existing:
+            raise HTTPException(400, "Bu klan bilan taklif yoki ittifoq allaqachon mavjud")
+        db.execute("""
+            INSERT INTO clan_alliances(proposer_clan_id,target_clan_id,status,created_at)
+            VALUES(?,?, 'pending', ?)
+        """, (membership["clan_id"], data.target_clan_id, stamp()))
+    log_event(user_id, "Ittifoq taklifi", f"Klan ID: {data.target_clan_id}")
+    return {"ok": True, "message": "Ittifoq taklifi yuborildi"}
+
+
+@app.post("/api/alliances/{alliance_id}/accept")
+async def accept_alliance(
+    alliance_id: int,
+    x_telegram_init_data: str = Header(default="")
+):
+    user_id = authorized_user(x_telegram_init_data)
+    with database() as db:
+        membership = db.execute(
+            "SELECT clan_id,role FROM clan_members WHERE user_id=?",
+            (user_id,)
+        ).fetchone()
+        if not membership or membership["role"] != "leader":
+            raise HTTPException(403, "Ittifoqni faqat klan rahbari tasdiqlaydi")
+        proposal = db.execute(
+            "SELECT * FROM clan_alliances WHERE id=? AND target_clan_id=? AND status='pending'",
+            (alliance_id, membership["clan_id"])
+        ).fetchone()
+        if not proposal:
+            raise HTTPException(404, "Kutilayotgan taklif topilmadi")
+        db.execute(
+            "UPDATE clan_alliances SET status='accepted' WHERE id=?",
+            (alliance_id,)
+        )
+    log_event(user_id, "Ittifoq qabul qilindi", f"Taklif ID: {alliance_id}")
+    return {"ok": True, "message": "Ittifoq muvaffaqiyatli tuzildi"}
 
 
 # =====================================================
@@ -1641,6 +1755,22 @@ async def participate(
 
     with database() as db:
 
+        event_row = db.execute(
+            "SELECT value FROM world WHERE key='world_event'"
+        ).fetchone()
+        event_key = (event_row["value"] if event_row else "ECHO SIGNAL")[:100]
+        already = db.execute(
+            "SELECT 1 FROM world_participants WHERE user_id=? AND event_key=?",
+            (user_id, event_key)
+        ).fetchone()
+        if already:
+            raise HTTPException(400, "Siz bu global hodisada allaqachon qatnashgansiz")
+
+        db.execute("""
+            INSERT INTO world_participants(user_id,event_key,participated_at)
+            VALUES(?,?,?)
+        """, (user_id, event_key, stamp()))
+
         db.execute("""
             UPDATE users
             SET nex=nex+25,xp=xp+10,
@@ -1976,6 +2106,9 @@ td{padding:8px 4px;border-bottom:1px solid #283b58}
  </div>
  <div class="title">MAVJUD KLANLAR</div>
  <div id="clanlist"></div>
+ <div class="title">🤝 ITTIFOQLAR</div>
+ <p class="muted">Klan rahbarlari boshqa klanlarga ittifoq taklifi yuborishi va kelgan taklifni tasdiqlashi mumkin.</p>
+ <div id="alliancelist"></div>
 </div>
 
 <div class="page" id="market">
@@ -2095,6 +2228,11 @@ function showPage(id){
 
  if(actions[id]) actions[id]();
 }
+
+setInterval(()=>{
+ const adminPage=document.getElementById("admin");
+ if(adminPage && adminPage.classList.contains("active")) loadAdmin();
+},15000);
 
 async function loadState(){
  state=await api("/api/state");
@@ -2239,10 +2377,53 @@ async function loadClans(){
     loadClans();
    }catch(e){message("⚠️ "+e.message);}
   };
+  const ally=document.createElement("button");
+  ally.textContent="🤝 ITTIFOQ TAKLIF QILISH";
+  ally.style.background="linear-gradient(90deg,#9b6b24,#bd8d3b)";
+  ally.onclick=async()=>{
+   try{
+    const result=await api("/api/alliances","POST",{target_clan_id:c.id});
+    message("✅ "+result.message);
+    loadAlliances();
+   }catch(e){message("⚠️ "+e.message);}
+  };
 
-  item.append(title,desc,btn);
+  item.append(title,desc,btn,ally);
   box.appendChild(item);
  });
+ await loadAlliances();
+}
+
+async function loadAlliances(){
+ const box=document.getElementById("alliancelist");
+ if(!box) return;
+ box.innerHTML="";
+ try{
+  const r=await api("/api/alliances");
+  if(!r.alliances.length){box.textContent="Hozircha ittifoq yoki taklif yo'q.";return;}
+  r.alliances.forEach(a=>{
+   const div=document.createElement("div");
+   div.className="item";
+   const title=document.createElement("h3");
+   title.textContent=a.proposer_name+" ↔ "+a.target_name;
+   const status=document.createElement("p");
+   status.textContent=a.status==="accepted"?"✅ Ittifoq faol":"⏳ Taklif kutilmoqda";
+   div.append(title,status);
+   if(a.status==="pending" && a.target_clan_id===r.my_clan_id && r.is_leader){
+    const accept=document.createElement("button");
+    accept.textContent="TAKLIFNI QABUL QILISH";
+    accept.onclick=async()=>{
+     try{
+      const result=await api("/api/alliances/"+a.id+"/accept","POST");
+      message("✅ "+result.message);
+      loadAlliances();
+     }catch(e){message("⚠️ "+e.message);}
+    };
+    div.appendChild(accept);
+   }
+   box.appendChild(div);
+  });
+ }catch(e){box.textContent="Ittifoqlarni yuklab bo'lmadi: "+e.message;}
 }
 
 async function createClan(){
