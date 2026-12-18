@@ -1,3 +1,4 @@
+
 import asyncio
 import hashlib
 import hmac
@@ -791,56 +792,78 @@ async def admin_callbacks(call: CallbackQuery):
 # =====================================================
 
 def verify_telegram(init_data):
+    """Validate Telegram Mini App initData using the bot-token HMAC.
 
-    if not BOT_TOKEN or not init_data:
-        raise HTTPException(401, "Telegram sessiyasi topilmadi")
+    For bot-token validation Telegram's data-check-string excludes only
+    the `hash` field. If Telegram includes `signature`, it remains in the
+    HMAC data-check-string.
+    """
+    if not BOT_TOKEN:
+        log.error("BOT_TOKEN Render Environment'da sozlanmagan")
+        raise HTTPException(503, "Server BOT_TOKEN sozlamasi topilmadi")
 
-    try:
-
-        data = dict(
-            parse_qsl(init_data, keep_blank_values=True)
+    if not init_data:
+        raise HTTPException(
+            401,
+            "Telegram initData kelmadi. Mini App'ni bot ichidan oching."
         )
 
+    try:
+        pairs = parse_qsl(init_data, keep_blank_values=True)
+        data = dict(pairs)
+
         received_hash = data.pop("hash", None)
-        data.pop("signature", None)
-
         if not received_hash:
-            raise ValueError("Hash yo'q")
+            raise ValueError("initData ichida hash mavjud emas")
 
+        # Telegram bot-token validation: exclude hash only.
         check_string = "\n".join(
             f"{key}={value}"
             for key, value in sorted(data.items())
         )
 
-        secret = hmac.new(
-            b"WebAppData",
-            BOT_TOKEN.encode(),
-            hashlib.sha256
+        secret_key = hmac.new(
+            key=b"WebAppData",
+            msg=BOT_TOKEN.encode("utf-8"),
+            digestmod=hashlib.sha256
         ).digest()
 
-        calculated = hmac.new(
-            secret,
-            check_string.encode(),
-            hashlib.sha256
+        calculated_hash = hmac.new(
+            key=secret_key,
+            msg=check_string.encode("utf-8"),
+            digestmod=hashlib.sha256
         ).hexdigest()
 
-        if not hmac.compare_digest(calculated, received_hash):
-            raise ValueError("Hash noto'g'ri")
+        if not hmac.compare_digest(calculated_hash, received_hash):
+            raise ValueError(
+                "HMAC mos kelmadi: Render BOT_TOKEN aynan shu botnikiligini tekshiring"
+            )
 
         auth_date = int(data["auth_date"])
+        age = time.time() - auth_date
+        if age < -60:
+            raise ValueError("auth_date kelajak vaqtini ko'rsatmoqda")
+        if age > 86400:
+            raise ValueError("Telegram sessiyasi eskirgan; Mini App'ni qayta oching")
 
-        if time.time() - auth_date > 86400:
-            raise ValueError("Sessiya eskirgan")
+        user_raw = data.get("user")
+        if not user_raw:
+            raise ValueError("initData ichida user maydoni yo'q")
 
-        return json.loads(data["user"])
+        user = json.loads(user_raw)
+        if not isinstance(user, dict) or not user.get("id"):
+            raise ValueError("Telegram user ma'lumoti noto'g'ri")
 
+        return user
+
+    except HTTPException:
+        raise
     except Exception as error:
-
-        log.warning("Mini App authentication error: %s", error)
-
+        log.warning("Mini App authentication failed: %s", error)
         raise HTTPException(
             401,
-            "Telegram autentifikatsiyasi muvaffaqiyatsiz"
+            "Telegram autentifikatsiyasi muvaffaqiyatsiz. "
+            "Bot tokeni va Mini App sessiyasini tekshiring."
         )
 
 
