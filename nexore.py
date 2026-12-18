@@ -1,4 +1,3 @@
-
 import asyncio
 import hashlib
 import hmac
@@ -41,7 +40,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-WEBAPP_URL = os.getenv("WEBAPP_URL", "https://nexora-bot.onrender.com").rstrip("/")
+WEBAPP_URL = os.getenv("WEBAPP_URL", "https://nexore-bot.onrender.com").rstrip("/")
 PORT = int(os.getenv("PORT", "10000"))
 
 ADMIN_ID = 7676544759
